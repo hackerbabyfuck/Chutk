@@ -242,29 +242,46 @@ def check_site(site_url, proxy=None, cc=None):
     if "error_code" in init_data:
         return str(init_data.get("message", "page error"))[:200]
 
-    # key_id can be at root, inside merchant{}, inside checkout{}, or keyless_header derived
-    kyid = init_data.get("key_id")
+    def _nonempty(v):
+        return v if (v and str(v).strip()) else None
+
+    # 1. root key_id (may be "" on keyless pages — treat as missing)
+    kyid = _nonempty(init_data.get("key_id"))
+    # 2. merchant.key_id
     if not kyid:
-        kyid = (init_data.get("merchant") or {}).get("key_id")
+        kyid = _nonempty((init_data.get("merchant") or {}).get("key_id"))
+    # 3. checkout.key_id
     if not kyid:
-        kyid = (init_data.get("checkout") or {}).get("key_id")
+        kyid = _nonempty((init_data.get("checkout") or {}).get("key_id"))
+    # 4. payment_link.merchant_id
     if not kyid:
-        # some pages embed it inside payment_link itself
-        kyid = (init_data.get("payment_link") or {}).get("merchant_id")
+        kyid = _nonempty((init_data.get("payment_link") or {}).get("merchant_id"))
+    # 5. keyless_header — encoded as base64 JSON: {"key_id":"rzp_live_xxx",...}
     if not kyid:
-        # keyless pages: derive from keyless_header prefix (rzp_live_XXXXXXXX)
+        klh_raw = init_data.get("keyless_header", "")
+        # try decode base64
+        try:
+            klh_dec = base64.b64decode(klh_raw + "==").decode("utf-8", errors="ignore")
+            m_klh = re.search(r'"key_id"\s*:\s*"(rzp_(?:live|test)_[A-Za-z0-9]+)"', klh_dec)
+            if m_klh:
+                kyid = m_klh.group(1)
+        except Exception:
+            pass
+    # 6. keyless_header raw string scan
+    if not kyid:
         klh_raw = init_data.get("keyless_header", "")
         m_klh = re.search(r'(rzp_(?:live|test)_[A-Za-z0-9]+)', klh_raw)
         if m_klh:
             kyid = m_klh.group(1)
+    # 7. scan full page HTML
     if not kyid:
-        # last resort: scan raw page html for rzp_ key
-        raw_html = r.text
-        m_raw = re.search(r'"key(?:_id)?"\s*:\s*"(rzp_(?:live|test)_[^"]{6,})"', raw_html)
+        m_raw = re.search(r'"key(?:_id)?"\s*:\s*"(rzp_(?:live|test)_[A-Za-z0-9]{6,})"', r.text)
         if m_raw:
             kyid = m_raw.group(1)
     if not kyid:
-        return f"key_id missing | keys={list(init_data.keys())[:10]}"
+        # dump first 200 chars of keyless_header to help debug
+        klh_peek = str(init_data.get("keyless_header", ""))[:200]
+        return f"key_id unresolvable | root_key_id={repr(init_data.get('key_id'))} | klh_peek={klh_peek}"
 
     pl = init_data.get("payment_link", {})
     plink = pl.get("id")
@@ -438,6 +455,36 @@ def check_site(site_url, proxy=None, cc=None):
     except Exception:
         pass
     return txt[:200]
+
+@app.route("/debug", methods=["GET"])
+def debug():
+    site = request.args.get("site", "").strip()
+    if not site:
+        return jsonify({"error": "site param required"}), 400
+    site = clean_site_url(site)
+    session = requests.Session()
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    r, init_data = fetch_site(site, session, ua)
+    if r is None:
+        return jsonify({"error": "fetch failed"})
+    if init_data is None:
+        return jsonify({"status": r.status_code, "url": r.url, "html_snippet": r.text[:800]})
+    # decode keyless_header if present
+    klh = init_data.get("keyless_header", "")
+    klh_decoded = None
+    try:
+        klh_decoded = base64.b64decode(klh + "==").decode("utf-8", errors="ignore")
+    except Exception:
+        klh_decoded = klh
+    return jsonify({
+        "keys": list(init_data.keys()),
+        "key_id": init_data.get("key_id"),
+        "merchant": init_data.get("merchant"),
+        "keyless_header_raw": klh[:300],
+        "keyless_header_decoded": klh_decoded[:300] if klh_decoded else None,
+        "payment_link_id": (init_data.get("payment_link") or {}).get("id"),
+        "payment_link_merchant_id": (init_data.get("payment_link") or {}).get("merchant_id"),
+    })
 
 @app.route("/", methods=["GET"])
 def index():
