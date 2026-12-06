@@ -322,11 +322,14 @@ def check_site(site_url, proxy=None, cc=None):
     try:
         od = json.loads(resp_o.text)
         if "error" in od:
-            return str(od["error"].get("description", "order failed"))[:200]
-        order_id = od["order"]["id"]
+            err = od["error"]
+            return f"order_error | code={err.get('code')} | desc={err.get('description','?')} | field={err.get('field','?')} | step={err.get('step','?')} | reason={err.get('reason','?')}"
+        order_id = od.get("order", od).get("id") or od.get("id")
+        if not order_id:
+            return f"order_id missing | resp={resp_o.text[:300]}"
         checkout_id = order_id.split("_")[1]
-    except Exception:
-        return f"order HTTP {resp_o.status_code}: {resp_o.text[:150]}"
+    except Exception as ex:
+        return f"order HTTP {resp_o.status_code}: {resp_o.text[:300]}"
 
     h_pub = {
         "Accept": "text/html,*/*",
@@ -483,6 +486,66 @@ def debug():
         "keyless_header_decoded": klh_decoded[:300] if klh_decoded else None,
         "payment_link_id": (init_data.get("payment_link") or {}).get("id"),
         "payment_link_merchant_id": (init_data.get("payment_link") or {}).get("merchant_id"),
+    })
+
+@app.route("/debug2", methods=["GET"])
+def debug2():
+    site = request.args.get("site", "").strip()
+    if not site:
+        return jsonify({"error": "site param required"}), 400
+    site = clean_site_url(site)
+    session = requests.Session()
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    r, init_data = fetch_site(site, session, ua)
+    if r is None or init_data is None:
+        return jsonify({"error": "fetch failed"})
+
+    merchant_obj = init_data.get("merchant") or {}
+    kyid = (init_data.get("key_id") or
+            merchant_obj.get("key_id") or
+            merchant_obj.get("id") or "")
+    is_keyless = not str(kyid).startswith("rzp_")
+    klh = init_data.get("keyless_header", "")
+    pl = init_data.get("payment_link", {})
+    plink = pl.get("id", "")
+    items = pl.get("payment_page_items", [])
+    ppid = items[0]["id"] if items else ""
+    name = rand_name()
+
+    try:
+        item_amt = items[0].get("item", {}).get("amount") if items else None
+        amo = int(item_amt) if item_amt else int(pl.get("min_amount_value", 100))
+    except Exception:
+        amo = 100
+    if amo < 1:
+        amo = 100
+
+    page_origin = urlparse(site).scheme + "://" + (urlparse(site).hostname or "pages.razorpay.com")
+    order_params = {"keyless_header": klh} if is_keyless else {"key_id": kyid}
+    h_order = {
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json",
+        "Origin": page_origin,
+        "Referer": page_origin + "/",
+        "User-Agent": ua,
+    }
+    resp_o = session.post(
+        f"https://api.razorpay.com/v1/payment_pages/{plink}/order",
+        params=order_params,
+        headers=h_order,
+        json={"notes": {"comment": "", "name": name}, "line_items": [{"payment_page_item_id": ppid, "amount": amo}]},
+        verify=False, timeout=30,
+    )
+    return jsonify({
+        "is_keyless": is_keyless,
+        "kyid": kyid,
+        "klh": klh[:80],
+        "plink": plink,
+        "ppid": ppid,
+        "amo": amo,
+        "order_params": order_params,
+        "order_status": resp_o.status_code,
+        "order_resp": resp_o.text[:600],
     })
 
 @app.route("/", methods=["GET"])
